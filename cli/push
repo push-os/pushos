@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""PushOS AI CLI wrapper (/usr/local/bin/push).
+
+Communicates with the local PushOS AI Daemon at http://127.0.0.1:8765.
+Uses Python standard library only so it runs anywhere without venv activation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Optional
+
+DEFAULT_DAEMON_URL = "http://127.0.0.1:8765"
+
+
+def get_base_url() -> str:
+    return os.environ.get("PUSHOS_AI_URL", DEFAULT_DAEMON_URL).rstrip("/")
+
+
+def api_request(
+    method: str,
+    path: str,
+    payload: Optional[dict[str, Any]] = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    url = f"{get_base_url()}{path}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("detail", body)
+        except json.JSONDecodeError:
+            detail = body
+        raise RuntimeError(f"Daemon error ({exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"Cannot reach PushOS AI Daemon at {get_base_url()} ({exc.reason}). "
+            "Check: systemctl status pushos-ai.service"
+        ) from exc
+
+
+def handle_pending_action(pending: dict[str, Any], raw_json: bool = False) -> int:
+    """Prompt the user in the terminal and confirm or reject a pending OS action."""
+    action_id = pending.get("action_id", "")
+    summary = pending.get("summary", "Execute action")
+    preview = pending.get("command_preview", "")
+    reason = pending.get("reason")
+    is_privileged = bool(pending.get("is_privileged", False))
+
+    print("\n--- Action Confirmation Required ---", file=sys.stderr)
+    if is_privileged:
+        print("[WARNING] This action requests elevated (sudo) privileges.", file=sys.stderr)
+    print(f"Action : {summary}", file=sys.stderr)
+    print(f"Command: {preview}", file=sys.stderr)
+    if reason:
+        print(f"Reason : {reason}", file=sys.stderr)
+
+    if not sys.stdin.isatty():
+        print(
+            f"Non-interactive terminal: rejecting action {action_id}. "
+            f"Approve manually via POST /actions/{action_id}/confirm.",
+            file=sys.stderr,
+        )
+        api_request("POST", f"/actions/{action_id}/confirm", {"approved": False})
+        return 2
+
+    try:
+        answer = input("Allow this action? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = "n"
+        print(file=sys.stderr)
+
+    approved = answer in {"y", "yes"}
+    result_resp = api_request(
+        "POST",
+        f"/actions/{action_id}/confirm",
+        {"approved": approved},
+    )
+    action = result_resp.get("action", {})
+
+    if raw_json:
+        print(json.dumps(action, indent=2))
+        return 0 if approved else 1
+
+    if not approved:
+        print("Action cancelled.")
+        return 1
+
+    res = action.get("result") or {}
+    if action.get("status") == "executed":
+        if res.get("stdout"):
+            print(res["stdout"], end="" if res["stdout"].endswith("\n") else "\n")
+        if res.get("stderr"):
+            print(res["stderr"], file=sys.stderr, end="" if res["stderr"].endswith("\n") else "\n")
+        if res.get("launched"):
+            print(f"Launched: {res['launched']} (pid {res.get('pid')})")
+        return 0
+
+    print(f"Action failed: {res.get('error', res)}", file=sys.stderr)
+    return 1
+
+
+def stream_chat(
+    prompt: str,
+    use_tools: bool,
+    verbose: bool,
+) -> int:
+    url = f"{get_base_url()}/chat"
+    body = json.dumps(
+        {
+            "prompt": prompt,
+            "stream": True,
+            "use_tools": use_tools,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+
+    printed_text = False
+    pending_action: Optional[dict[str, Any]] = None
+
+    try:
+        with urllib.request.urlopen(req, timeout=180.0) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                event = json.loads(payload_str)
+                etype = event.get("type")
+
+                if etype == "delta":
+                    text = event.get("content", "")
+                    if text:
+                        print(text, end="", flush=True)
+                        printed_text = True
+                elif etype == "tool_result":
+                    if verbose:
+                        print(
+                            f"\n[tool] {event.get('tool')} -> {event.get('status')}",
+                            file=sys.stderr,
+                        )
+                elif etype == "confirmation_required":
+                    pending_action = event.get("pending_action")
+                elif etype == "error":
+                    if printed_text:
+                        print()
+                    print(f"Error: {event.get('detail')}", file=sys.stderr)
+                    return 1
+                elif etype == "done":
+                    break
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"Daemon error ({exc.code}): {err_body}", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as exc:
+        print(
+            f"Cannot reach PushOS AI Daemon at {get_base_url()} ({exc.reason}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if printed_text:
+        print()
+
+    if pending_action:
+        return handle_pending_action(pending_action)
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="push",
+        description="PushOS AI command-line interface.",
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="*",
+        help="Prompt to send to the PushOS AI Daemon.",
+    )
+    parser.add_argument("--health", action="store_true", help="Show daemon and Ollama health.")
+    parser.add_argument("--models", action="store_true", help="List available local and online models.")
+    parser.add_argument("--config", action="store_true", help="Show current daemon configuration.")
+    parser.add_argument("--backend", choices=["ollama", "online"], help="Update active backend.")
+    parser.add_argument("--model", help="Update active model name.")
+    parser.add_argument("--api-url", help="Update online OpenAI-compatible API base URL.")
+    parser.add_argument("--api-key", help="Update online API key (pass '' to clear).")
+    parser.add_argument("--no-stream", action="store_true", help="Disable streaming output.")
+    parser.add_argument("--no-tools", action="store_true", help="Disable OS tool calling.")
+    parser.add_argument("--json", action="store_true", help="Print raw JSON output.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show tool execution status.")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    try:
+        config_patch: dict[str, Any] = {}
+        if args.backend is not None:
+            config_patch["backend"] = args.backend
+        if args.model is not None:
+            config_patch["active_model"] = args.model
+        if args.api_url is not None:
+            config_patch["online_api_base_url"] = args.api_url
+        if args.api_key is not None:
+            config_patch["online_api_key"] = args.api_key
+
+        if config_patch:
+            updated = api_request("POST", "/config", config_patch)
+            print(json.dumps(updated, indent=2))
+            if not args.prompt:
+                return 0
+
+        if args.health:
+            data = api_request("GET", "/health")
+            print(json.dumps(data, indent=2))
+            return 0
+
+        if args.models:
+            data = api_request("GET", "/models")
+            print(json.dumps(data, indent=2))
+            return 0
+
+        if args.config:
+            data = api_request("GET", "/config")
+            print(json.dumps(data, indent=2))
+            return 0
+
+        prompt = " ".join(args.prompt).strip()
+        if not prompt:
+            print('Usage: push "check my RAM usage"  (or run `push --help`)', file=sys.stderr)
+            return 1
+
+        if args.no_stream or args.json:
+            resp = api_request(
+                "POST",
+                "/chat",
+                {
+                    "prompt": prompt,
+                    "stream": False,
+                    "use_tools": not args.no_tools,
+                },
+            )
+            if args.json:
+                print(json.dumps(resp, indent=2))
+            else:
+                if resp.get("response"):
+                    print(resp["response"])
+            if resp.get("pending_action"):
+                return handle_pending_action(resp["pending_action"], raw_json=args.json)
+            return 0
+
+        return stream_chat(prompt, use_tools=not args.no_tools, verbose=args.verbose)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,22 @@
+[Unit]
+Description=PushOS AI Daemon
+Documentation=https://pushos.local/docs/ai-daemon
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pushos-ai
+Environment=PYTHONUNBUFFERED=1
+Environment=PUSHOS_CONFIG_PATH=/opt/pushos-ai/config.json
+ExecStart=/opt/pushos-ai/venv/bin/uvicorn daemon.main:app --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Basic hardening while permitting local OS inspection and user-approved actions
+NoNewPrivileges=false
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
