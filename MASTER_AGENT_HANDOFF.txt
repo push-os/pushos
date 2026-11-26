@@ -1,0 +1,135 @@
+================================================================================
+PUSHOS AI DAEMON — MASTER AI AGENT HANDOFF & CONTEXT PROMPT (v0.2.0)
+================================================================================
+
+Use the prompt/context below to brief a master AI agent (for building the PushOS
+First-Boot Wizard, KDE Plasma 6 widgets, Cubic ISO build automation, or further
+OS integrations) on everything built in the `pushos-ai` layer.
+
+--------------------------------------------------------------------------------
+1. SYSTEM CONTEXT & GOAL
+--------------------------------------------------------------------------------
+- Target OS: PushOS, a custom Linux distribution based on Ubuntu 26.04 LTS
+  (Resolute) Server customized via Cubic, running a minimal KDE Plasma 6 desktop
+  (Otto dark theme).
+- Architecture Goal: Instead of bundling large LLM weights inside the ISO,
+  PushOS ships a lightweight, OS-level FastAPI AI daemon (`pushos-ai.service`)
+  listening strictly on `http://127.0.0.1:8765`.
+  A first-boot wizard scans hardware (RAM/VRAM) and configures the daemon via
+  `POST /config` to use either:
+    1) Local Ollama (`http://127.0.0.1:11434`, running via systemd), or
+    2) An OpenAI-compatible online API (e.g., Groq or Hugging Face Inference).
+- Pre-configured Target Environment inside Cubic chroot:
+    - Python venv: `/opt/pushos-ai/venv`
+    - Pre-installed packages: `fastapi`, `uvicorn`, `httpx`, `pydantic`, `psutil`
+    - Install root: `/opt/pushos-ai/`
+    - GitHub Organization Repo: `https://github.com/push-os/pushos.git` (branch `main`)
+
+--------------------------------------------------------------------------------
+2. REPOSITORY STRUCTURE & WHAT EACH FILE DOES
+--------------------------------------------------------------------------------
+/opt/pushos-ai/
+├── daemon/
+│   ├── __init__.py       # Package marker; `__version__ = "0.2.0"`.
+│   ├── config.py         # Pydantic config manager (`PushOSConfig`, `ConfigUpdate`,
+│   │                     # `ConfigPublicView`, `ConfigManager`).
+│   │                     # - Reads/writes `/opt/pushos-ai/config.json` (or `PUSHOS_CONFIG_PATH`).
+│   │                     # - Atomic file writes with `0600` permissions on POSIX.
+│   │                     # - Validates `ollama_base_url` and `online_api_base_url` to require
+│   │                     #   `http://` or `https://` + host (422 on malformed URLs).
+│   │                     # - Instructs the model in `DEFAULT_SYSTEM_PROMPT` to emit tool calls
+│   │                     #   immediately rather than asking for confirmation in prose (and auto-
+│   │                     #   migrates the legacy v0.1.0 default prompt on load).
+│   │                     # - Masks `online_api_key` in `GET /config` and preserves existing keys
+│   │                     #   on partial updates.
+│   ├── tools.py          # Safe OS-automation and tool-execution layer.
+│   │                     # - `ToolRisk.READ_ONLY` (auto-executed during `/chat`):
+│   │                     #     * `get_system_stats`: CPU %, cores, RAM/swap GB & %, uptime (`psutil`).
+│   │                     #     * `check_disk_usage`: partition or path disk usage (`psutil`).
+│   │                     #     * `list_files`: directory listing resolving `~`/default to the active
+│   │                     #       user's `terminal_context["home"]` (capped at 200 entries).
+│   │                     #     * `get_system_info`: `/etc/os-release`, kernel, desktop, `nvidia-smi`.
+│   │                     # - `ToolRisk.REQUIRES_CONFIRMATION` (NEVER auto-executed):
+│   │                     #     * `open_app`: launches desktop apps/files/URLs detached with user env.
+│   │                     #     * `run_shell_command`: runs shell commands; when `use_sudo=False`,
+│   │                     #       executes in `terminal_context["cwd"]`, sets user's `HOME`/`USER`,
+│   │                     #       and drops root uid/gid to the logged-in user so files belong to
+│   │                     #       the user, not `root`.
+│   │                     # - Security boundary: `execute_tool_call()` creates a `PendingAction`
+│   │                     #   in `ActionManager` (UUID `action_id`, 600s TTL) until confirmed via
+│   │                     #   `POST /actions/{action_id}/confirm`.
+│   ├── router.py         # Async `httpx` LLM client (`LLMRouter`) supporting Ollama (`/api/tags`,
+│   │                     # `/api/chat`) and OpenAI-compatible (`/models`, `/chat/completions`),
+│   │                     # streaming & non-streaming, with fallback if tools are unsupported.
+│   └── main.py           # FastAPI service (`create_app()`, `app`), bound to `127.0.0.1:8765`.
+│                         # Includes `SessionManager` (30-min idle TTL, 8-message sliding window,
+│                         # 500-char tool output truncation, orphaned-tool-message cleanup) and
+│                         # per-turn `terminal_context` injection into the system prompt.
+│                         # Routes:
+│                         #   GET    /health
+│                         #   GET    /config
+│                         #   POST   /config
+│                         #   GET    /models
+│                         #   GET    /tools
+│                         #   POST   /chat                     -> accepts `session_id` & `terminal_context`
+│                         #   DELETE /sessions/{session_id}    -> clears tab memory
+│                         #   GET    /actions/pending
+│                         #   POST   /actions/{action_id}/confirm
+├── cli/
+│   └── push              # Executable Python 3 stdlib-only CLI wrapper (`/usr/local/bin/push`).
+│                         # - Sends `session_id = f"tty-{os.getppid()}"` and `terminal_context`
+│                         #   (`cwd`, `user`, `home`, display env vars, and `/tmp/pushos-ctx-{ppid}`).
+│                         # - Reads piped `stdin` (capped at 8 KB) when `not sys.stdin.isatty()`.
+│                         # - Supports `--new` / `--clear`, `--health`, `--models`, `--config`,
+│                         #   `--backend`, `--model`, `--api-url`, `--api-key`, `--no-stream`,
+│                         #   `--no-tools`, `--json`, `-v/--verbose`.
+├── tests/
+│   └── test_daemon.py    # FastAPI `TestClient` + `httpx.MockTransport` tests for config, URL
+│                         # validation, tool confirmation gate, user-scoped paths, session memory,
+│                         # and CLI stdin/hook helpers.
+├── pushos-ai.service     # Systemd unit (`After=network.target ollama.service`, `WantedBy=multi-user.target`).
+├── README.md             # Setup and endpoint overview.
+├── .gitignore            # Excludes `__pycache__/`, `.pytest_cache/`, `venv/`, `config.json`, `.env`.
+└── .gitattributes        # Enforces LF (`eol=lf`).
+
+--------------------------------------------------------------------------------
+3. HOW TO INSTALL / UPDATE IN CUBIC CHROOT & BUNDLE INTO THE ISO
+--------------------------------------------------------------------------------
+IMPORTANT: `/opt/pushos-ai/venv` already exists in the Cubic chroot. Do NOT run
+`git clone ... /opt/pushos-ai` directly. Clone to `/tmp` and copy over:
+
+  git clone https://github.com/push-os/pushos.git /tmp/pushos-src
+  cp -r /tmp/pushos-src/daemon \
+        /tmp/pushos-src/cli \
+        /tmp/pushos-src/tests \
+        /tmp/pushos-src/pushos-ai.service \
+        /tmp/pushos-src/README.md \
+        /opt/pushos-ai/
+  rm -rf /tmp/pushos-src
+
+  chmod +x /opt/pushos-ai/cli/push
+  ln -sf /opt/pushos-ai/cli/push /usr/local/bin/push
+  cp /opt/pushos-ai/pushos-ai.service /etc/systemd/system/pushos-ai.service
+  systemctl enable pushos-ai.service
+
+Validate inside Cubic chroot:
+  /opt/pushos-ai/venv/bin/python -m compileall -q /opt/pushos-ai/daemon /opt/pushos-ai/cli/push /opt/pushos-ai/tests
+  /opt/pushos-ai/venv/bin/python -c "from daemon.main import app; print('OK:', app.title, app.version)"
+  systemd-analyze verify /etc/systemd/system/pushos-ai.service
+  /opt/pushos-ai/venv/bin/python -m pytest -v /opt/pushos-ai/tests/test_daemon.py
+
+--------------------------------------------------------------------------------
+4. LIVE VM VERIFICATION CHECKLIST (v0.2.0)
+--------------------------------------------------------------------------------
+1. `push -v "create a text file on Desktop named xyz.txt"`
+   -> LLM emits `run_shell_command` immediately; CLI shows `[y/N]`; approving creates
+      `/home/<user>/Desktop/xyz.txt` owned by `<user>`, not `root`.
+2. `push "what file did we just create?"`
+   -> Remembers `xyz.txt` from the prior turn in the same Konsole tab.
+3. `push --clear`
+   -> Clears session memory for that terminal tab (`DELETE /sessions/tty-<ppid>`).
+4. `ls /nonexistent 2>&1 | push "explain this error"`
+   -> Reads piped stderr (up to 8 KB) and explains the error.
+5. `curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8765/config -H "Content-Type: application/json" -d '{"online_api_base_url":"api.groq.com"}'`
+   -> Returns `422`.
+================================================================================

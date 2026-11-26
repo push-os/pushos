@@ -8,18 +8,48 @@ import tempfile
 from pathlib import Path
 from threading import Lock
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 DEFAULT_CONFIG_PATH = "/opt/pushos-ai/config.json"
 
-DEFAULT_SYSTEM_PROMPT = (
+_LEGACY_V01_SYSTEM_PROMPT = (
     "You are PushOS AI, the native assistant for PushOS (Ubuntu 26.04 with KDE Plasma 6). "
     "Be concise, accurate, and helpful. You have access to read-only system inspection tools "
     "(system stats, disk usage, file listing, OS/hardware info) and state-changing tools "
     "(open apps, run shell commands) that always require explicit user confirmation before running. "
     "Use read-only tools when the user asks about their system state instead of guessing."
 )
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are PushOS AI, the native assistant for PushOS (Ubuntu 26.04 with KDE Plasma 6). "
+    "Be concise, accurate, and helpful. You have access to read-only system inspection tools "
+    "(system stats, disk usage, file listing, OS/hardware info) and state-changing OS tools "
+    "(open apps, run shell commands). "
+    "Use read-only tools when the user asks about their system state instead of guessing. "
+    "When the user asks to perform an OS action (creating files, running shell commands, opening apps), "
+    "IMMEDIATELY call the appropriate tool (e.g., `run_shell_command` or `open_app`). "
+    "Do NOT ask for confirmation in text—the PushOS daemon automatically pauses and handles user "
+    "confirmation before executing any state-changing tool."
+)
+
+
+def _validate_http_url(value: Optional[str]) -> Optional[str]:
+    """Strip whitespace/trailing slashes and require a valid http(s) URL."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("URL must be a string.")
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("URL cannot be empty.")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise ValueError("URL must start with 'http://' or 'https://'.")
+    parsed = urlsplit(cleaned)
+    if not parsed.netloc:
+        raise ValueError("URL must include a valid host (e.g. 'https://api.groq.com/openai/v1').")
+    return cleaned
 
 
 def get_config_path() -> Path:
@@ -52,9 +82,16 @@ class PushOSConfig(BaseModel):
 
     @field_validator("ollama_base_url", "online_api_base_url", mode="before")
     @classmethod
-    def _strip_trailing_slash(cls, value: str) -> str:
-        if isinstance(value, str):
-            return value.strip().rstrip("/")
+    def _validate_urls(cls, value: str) -> str:
+        validated = _validate_http_url(value)
+        assert validated is not None
+        return validated
+
+    @field_validator("system_prompt", mode="before")
+    @classmethod
+    def _migrate_legacy_prompt(cls, value: Optional[str]) -> str:
+        if not value or value == _LEGACY_V01_SYSTEM_PROMPT:
+            return DEFAULT_SYSTEM_PROMPT
         return value
 
 
@@ -71,6 +108,11 @@ class ConfigUpdate(BaseModel):
     online_models: Optional[list[str]] = None
     system_prompt: Optional[str] = None
     request_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=600)
+
+    @field_validator("ollama_base_url", "online_api_base_url", mode="before")
+    @classmethod
+    def _validate_urls(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_http_url(value)
 
     @field_validator("active_model", mode="before")
     @classmethod
